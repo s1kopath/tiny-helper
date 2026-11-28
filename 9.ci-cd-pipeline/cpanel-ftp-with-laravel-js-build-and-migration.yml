@@ -1,0 +1,80 @@
+name: 🚀 Deploy to cPanel via FTP
+
+on:
+  push:
+    branches: ["production"]
+  # NOTE: no `pull_request: closed` trigger — a merged PR already fires the push
+  # event above, and a second trigger made two deploys run at the same time.
+
+# Serialize deploys: overlapping FTP-Deploy-Action runs prune each other's files
+# (the action deletes remote files absent from its own checkout), so an older
+# concurrent run could delete a freshly-uploaded migration before /deploy/migrate
+# ever saw it — silently leaving the table missing.
+concurrency:
+  group: ftp-deploy-production
+  cancel-in-progress: false
+
+jobs:
+  ftp-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      # The admin assets (public/build) are not in git: build them here, on GitHub's machine, so the
+      # FTP step uploads them with the code (the action skips only .git* and node_modules, not
+      # .gitignore'd files). The server needs no Node. A failed build stops the job before any upload,
+      # and the manifest check keeps an empty build from wiping the server's public/build.
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Build admin assets
+        run: |
+          npm ci
+          npm run build
+          test -f public/build/manifest.json
+
+      - name: FTP Deploy
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.4
+        with:
+          server: ${{ secrets.FTP_HOST }}
+          username: ${{ secrets.FTP_USER }}
+          password: ${{ secrets.FTP_PASS }}
+          protocol: ftp
+          server-dir: /public_html/ # 👈 FTP server directory only the path access given to account
+          state-name: .ftp-deploy-sync-state.json # 👈 keeps track of last deploy
+
+      # cPanel has no SSH, so run migrations by hitting a secret-guarded endpoint
+      # once the files are uploaded. The checkout's migration file list is sent as
+      # the body: the endpoint 500s if any file never reached the server, or if
+      # anything is still pending after `migrate` — so a silent no-op fails here.
+      #
+      # No -L on purpose: a 301/302 means DEPLOY_URL is not the final URL
+      # (http:// instead of https://, non-canonical host, or a trailing slash).
+      # Redirects used to pass as a success and curl exited 0 without the
+      # migration ever running.
+      - name: Run migrations & clear caches
+        env:
+          DEPLOY_URL: ${{ secrets.DEPLOY_URL }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+        run: |
+          expected=$(ls -1 database/migrations/*.php | sed -e 's|.*/||' -e 's/\.php$//' | jq -R . | jq -s -c .)
+          body=$(mktemp)
+          status=$(curl --silent --show-error --output "$body" --write-out '%{http_code}' \
+               --retry 3 --retry-delay 5 --max-time 360 \
+               -X POST \
+               -H "Authorization: Bearer $DEPLOY_TOKEN" \
+               -H "Content-Type: application/json" \
+               --data "{\"migrations\":$expected}" \
+               "${DEPLOY_URL%/}/deploy/migrate") || true
+          cat "$body"
+          if [ "$status" != "200" ]; then
+            echo "::error::POST /deploy/migrate returned HTTP ${status:-no response} — see body above. A 301 means DEPLOY_URL is not the final URL: update the secret to the canonical https URL (no trailing slash)."
+            exit 1
+          fi
+
+
