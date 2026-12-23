@@ -12,7 +12,9 @@ use Illuminate\Support\Facades\Log;
 /**
  * POST /deploy/migrate — runs pending migrations and clears stale caches on hosts without SSH.
  * Authenticated by a bearer token (config app.deploy_token, env DEPLOY_TOKEN) compared in
- * constant time; disabled (404) while no token is configured.
+ * constant time; disabled (404) while no token is configured. Some cPanel PHP handlers drop
+ * the Authorization header before PHP sees it, so the token is also read from X-Deploy-Token.
+ * A refusal says in plain text whether no token arrived or it did not match, for the CI log.
  *
  * The JSON body must list the migration files shipped by the deploy
  * ({"migrations": ["<name>", ...]}). The request fails with 500 when any of them are missing
@@ -21,14 +23,30 @@ use Illuminate\Support\Facades\Log;
  */
 class MigrateController extends Controller
 {
+    /** Fallback header for hosts whose PHP handler strips Authorization */
+    public const TOKEN_HEADER = 'X-Deploy-Token';
+
     public function __invoke(Request $request): Response
     {
         $expected = (string) config('app.deploy_token');
         abort_if($expected === '', 404);
 
-        if (! hash_equals($expected, (string) $request->bearerToken())) {
-            Log::warning('Deploy migrate: rejected token', ['ip' => $request->ip()]);
-            abort(403);
+        $given = $this->givenToken($request);
+        if ($given === '') {
+            Log::warning('Deploy migrate: no token reached the app', ['ip' => $request->ip()]);
+
+            return $this->plain('No deploy token reached the app. Send it as "Authorization: Bearer <token>" or "'.self::TOKEN_HEADER.': <token>" (the web server may drop Authorization).', 403);
+        }
+
+        if (! hash_equals($expected, $given)) {
+            // Lengths only, never the values: a length off by one is a pasted space or line break
+            Log::warning('Deploy migrate: rejected token', [
+                'ip' => $request->ip(),
+                'given_length' => strlen($given),
+                'expected_length' => strlen($expected),
+            ]);
+
+            return $this->plain('The deploy token does not match DEPLOY_TOKEN on the server. Check the GitHub secret and the server .env hold the same value, and delete bootstrap/cache/config.php if the config is cached.', 403);
         }
 
         $shipped = $this->shippedMigrations($request);
@@ -85,6 +103,15 @@ class MigrateController extends Controller
         Log::info('Deploy migrate: ran migrations and cleared caches', ['ip' => $request->ip()]);
 
         return $this->plain($output, 200);
+    }
+
+    /**
+     * The token the caller sent: the bearer token, else the X-Deploy-Token header,
+     * else an empty string.
+     */
+    protected function givenToken(Request $request): string
+    {
+        return (string) ($request->bearerToken() ?: $request->header(self::TOKEN_HEADER, ''));
     }
 
     /**
